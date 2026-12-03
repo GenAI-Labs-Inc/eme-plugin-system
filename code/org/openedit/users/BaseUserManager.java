@@ -11,6 +11,7 @@ import java.util.TreeSet;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.openedit.Data;
+import org.openedit.MultiValued;
 import org.openedit.OpenEditException;
 import org.openedit.WebPageRequest;
 import org.openedit.data.Searcher;
@@ -19,7 +20,6 @@ import org.openedit.event.EventManager;
 import org.openedit.event.WebEvent;
 import org.openedit.hittracker.HitTracker;
 import org.openedit.users.authenticate.AuthenticationRequest;
-import org.openedit.users.authenticate.PasswordGenerator;
 import org.openedit.util.StringEncryption;
 
 public class BaseUserManager implements UserManager
@@ -121,15 +121,6 @@ public class BaseUserManager implements UserManager
 	{
 
 		return getUserSearcher().getAllHits();
-	}
-
-	public boolean authenticate(User inUser, String inPassword) throws UserManagerException
-	{
-		AuthenticationRequest req = new AuthenticationRequest();
-		req.setUser(inUser);
-		req.setPassword(inPassword);
-		req.setCatalogId(getCatalogId());
-		return authenticate(req);
 	}
 
 	public boolean authenticate(AuthenticationRequest inReq) throws UserManagerException
@@ -238,14 +229,13 @@ public class BaseUserManager implements UserManager
 	}
 
 	@Override
-	public User createUser(String inUserName, String inPassword) throws UserManagerException
+	public User createUser(String inUserName) throws UserManagerException
 	{
 		User user = (User) getUserSearcher().createNewData();
 		if (inUserName != null)
 		{
 			user.setUserName(cleanUsername(inUserName));
 		}
-		user.setPassword(inPassword);
 		saveUser(user);
 		return user;
 	}
@@ -337,19 +327,6 @@ public class BaseUserManager implements UserManager
 	}
 
 	@Override
-	public String encryptPassword(User inUser) throws OpenEditException
-	{
-
-		return getUserSearcher().encryptPassword(inUser);
-	}
-
-	@Override
-	public String decryptPassword(User inUser) throws OpenEditException
-	{
-		return getUserSearcher().decryptPassword(inUser);
-	}
-
-	@Override
 	public void setEventManager(EventManager inHandler)
 	{
 		fieldEventManager = inHandler;
@@ -362,12 +339,11 @@ public class BaseUserManager implements UserManager
 	}
 
 	@Override
-	public User createGuestUser(String inAccount, String inPassword, String inGroupId)
+	public User createGuestUser(String inAccount, String inGroupId)
 	{
 		User user = (User) getUserSearcher().createNewData();
 		user.setId(inAccount);
 		user.setUserName(inAccount);
-		user.setPassword(inPassword);
 		// Virtual user causing issues with paypal
 		user.setVirtual(true);
 		user.setEnabled(false);
@@ -389,12 +365,11 @@ public class BaseUserManager implements UserManager
 	{}
 
 	@Override
-	public AuthenticationRequest createAuthenticationRequest(WebPageRequest inReq, String password, User user)
+	public AuthenticationRequest createAuthenticationRequest(WebPageRequest inReq, User user)
 	{
 		AuthenticationRequest aReq = new AuthenticationRequest();
 		aReq.setUser(user);
 		aReq.setCatalogId(getCatalogId());
-		aReq.setPassword(password);
 
 		String domain = inReq.getRequestParameter("domain");
 		if (domain == null)
@@ -440,26 +415,83 @@ public class BaseUserManager implements UserManager
 	}
 
 	@Override
-	public String getEnterMediaKey(User user)
+	public User getUserByBearerToken(String inToken)
 	{
-		String tempkey = getStringEncryption().getTempEnterMediaKey(user);
-		return tempkey;
-	}
-
-	@Override
-	public void logIntoApp(WebPageRequest inReq, User inUser)
-	{
-		String md5 = getStringEncryption().getPasswordMd5(inUser.getPassword());
-		String value = inUser.getUserName() + "md542" + md5;
-		inReq.putPageValue("entermediakey", value); // TODO: Remove this, its slow
-		String catalogid = inReq.findPathValue("catalogid");
-		inReq.putSessionValue(catalogid + "user", inUser);
-		inReq.putPageValue("user", inUser);
-
+		StringEncryption encryption = getStringEncryption();
+		if (inToken == null)
+		{
+			return null;
+		}
+		if (encryption.isAppPassword(inToken))
+		{
+			String[] parsed = encryption.parseAppPassword(inToken);
+			if (parsed == null)
+			{
+				return null;
+			}
+			Data key = getSearcherManager().getCachedData("system", "userkey", parsed[0]);
+			if (key == null || !Boolean.parseBoolean(key.get("enabled")) || !"apppassword".equals(key.get("keytype")) || !encryption.verifyAppSecret(parsed[1], key.get("secrethash")))
+			{
+				return null;
+			}
+			User user = getUser(key.get("userid"));
+			if (user == null || !user.isEnabled())
+			{
+				return null;
+			}
+			// Saving clears the cache entry, so only record usage about once an hour
+			Date last = key instanceof MultiValued ? ((MultiValued) key).getDate("lastused") : null;
+			if (last == null || System.currentTimeMillis() - last.getTime() > 60L * 60L * 1000L)
+			{
+				key.setValue("lastused", new Date());
+				getSearcherManager().getSearcher("system", "userkey").saveData(key);
+			}
+			return user;
+		}
+		String[] parsed = encryption.parseAccessToken(inToken);
+		if (parsed == null)
+		{
+			return null;
+		}
+		Data key = getSearcherManager().getCachedData("system", "userkey", parsed[1]);
+		if (key == null || !Boolean.parseBoolean(key.get("enabled")) || !parsed[0].equals(key.get("userid")))
+		{
+			return null;
+		}
+		User user = getUser(parsed[0]);
+		if (user != null && user.isEnabled() && encryption.verifyAccessToken(parsed, key.get("publickey")))
+		{
+			return user;
+		}
+		return null;
 	}
 
 	@Override
 	public String createNewTempLoginKey(String userid, String email, String first, String last, String screenName, boolean force)
+	{
+		String code = findOrCreateTempLogin(userid, email, first, last, screenName, force).get("securitycode");
+		return code;
+	}
+
+	/**
+	 * Long random token for login links. Unlike the 6 digit code it cannot be guessed, so a link may carry it.
+	 * Shares the row (and the one hour life, and single use) of the 6 digit code created for the same email.
+	 */
+	@Override
+	public String createNewTempLoginLink(String userid, String email, String first, String last, String screenName)
+	{
+		Data row = findOrCreateTempLogin(userid, email, first, last, screenName, false);
+		String token = row.get("linktoken");
+		if (token == null)
+		{
+			token = getStringEncryption().randomCharacterString() + getStringEncryption().randomCharacterString();
+			row.setValue("linktoken", token);
+			getSearcherManager().getSearcher("system", "templogincode").saveData(row);
+		}
+		return token;
+	}
+
+	protected Data findOrCreateTempLogin(String userid, String email, String first, String last, String screenName, boolean force)
 	{
 		// Create a new one for this user
 		Searcher searcher = getSearcherManager().getSearcher("system", "templogincode");
@@ -472,10 +504,16 @@ public class BaseUserManager implements UserManager
 		cal.add(Calendar.HOUR, -1); // 24 hours
 		Date newerthan = cal.getTime();
 		Data found = searcher.query().match("email", email.toLowerCase()).after("date", newerthan).searchOne();
+
 		if (found != null && !force)
-		{ // force is mostly set to true so we will skip this and make a new one
-			return found.get("securitycode");
+		{ 
+			// force is mostly set to true so we will skip this and make a new one
+			//log.info("Existing code sent: " + found.get("securitycode"));
+			return found;
 		}
+		Random random = new Random();
+		String code = String.format("%06d", random.nextInt(999999));
+		log.info("new security code: " + code + " " + email);
 
 		Data data = searcher.createNewData();
 		data.setValue("user", userid);
@@ -485,13 +523,11 @@ public class BaseUserManager implements UserManager
 		data.setValue("email", email.toLowerCase());
 		data.setValue("date", new Date());
 
-		Random random = new Random();
-		String key = String.format("%06d", random.nextInt(999999));
-		data.setValue("securitycode", key);
+		data.setValue("securitycode", code);
 
 		searcher.saveData(data);
 
-		return key;
+		return data;
 	}
 
 	@Override
@@ -502,15 +538,16 @@ public class BaseUserManager implements UserManager
 		Calendar cal = Calendar.getInstance();
 		cal.add(Calendar.DAY_OF_YEAR, -5); // 5 days
 		Date newerthan = cal.getTime();
-		Data found = searcher.query().exact("securitycode", inTemplogincode).after("date", newerthan).sort("date").searchOne();
+		// Codes longer than the 6 digit typed code are link tokens
+		String field = inTemplogincode != null && inTemplogincode.length() > 6 ? "linktoken" : "securitycode";
+		Data found = searcher.query().exact(field, inTemplogincode).after("date", newerthan).sort("date").searchOne();
 		if (found != null)
 		{
 			String email = found.get("email");
 			if (inEmail.equalsIgnoreCase(email))
 			{
 				// Must be valid user
-				String tmppassword = new PasswordGenerator().generate();
-				User user = createGuestUser(null, tmppassword, groupid);
+				User user = createGuestUser(null, groupid);
 				user.setVirtual(false);
 				user.setEnabled(true);
 				user.setValue("firstName", found.get("firstName"));

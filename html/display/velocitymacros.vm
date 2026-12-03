@@ -64,6 +64,7 @@ $!jsonUtil.toJsonArray($list)
 #end
 #macro(jesc $object)"$!jsonUtil.escape($object)"#end
 #macro(jrender $object)$!jsonUtil.escape($object)#end
+#macro(jtext $t)$!jsonUtil.escape($context.getText($t))#end
 #macro(json $hit $details)
 { 
 #jsonpartial($hit, $details)
@@ -71,7 +72,7 @@ $!jsonUtil.toJsonArray($list)
 #end 
 
 #macro(rendervalue $hit $detail $value)
-"${detail.id}":#if($detail.isMultiValue())[
+"${detail.id}":#if($detail.isViewType("password"))"***"#elseif($detail.isMultiValue())[
 #foreach($mvalue in $hit.getValues($detail.id))
 #if(${foreach.count} > 1),#end
 #datajsonmin($detail $mvalue)

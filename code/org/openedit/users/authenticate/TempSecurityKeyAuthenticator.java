@@ -47,31 +47,18 @@ public class TempSecurityKeyAuthenticator extends BaseAuthenticator
 		Calendar cal  = Calendar.getInstance();
 		cal.add(Calendar.HOUR, -1); //24 hours
 		Date newerthan = cal.getTime();
-		Data found = searcher.query().exact("user",user.getId()).exact("securitycode",code).after("date",newerthan).searchOne();
+		Data found = searcher.query().exact("user",user.getId()).exact(code.length() > 6 ? "linktoken" : "securitycode",code).after("date",newerthan).searchOne();
 
 		if( found == null)
 		{
-			if( "testautologinuser".equals(user.getId()))
-			{
-				if( "666666".equals( code ) ) 
-				{
-					if( user.isEnabled())
-					{
-						return true;
-					}
-				}
-			}
-			else
-			{
-				log.error("Security code expired or missing " + code);
-				throw new UserManagerException("Security code expired or missing");
-			}
+			log.error("Security code expired or missing " + code);
+			throw new UserManagerException("Security code expired or missing");
 		}
 
 		
 		if( found != null)
 		{
-			String securitycode = found.get("securitycode");  //Double checking
+			String securitycode = found.get(code.length() > 6 ? "linktoken" : "securitycode");  //Double checking
 			if( code.equals(securitycode))
 			{
 				HitTracker codes = searcher.query().exact("user",user.getId()).search();
